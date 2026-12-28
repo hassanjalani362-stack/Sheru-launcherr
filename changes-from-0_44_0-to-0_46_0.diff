@@ -1,0 +1,553 @@
+diff -urN /tmp/o2/.github/workflows/android.yml ./.github/workflows/android.yml
+--- /tmp/o2/.github/workflows/android.yml	2026-12-28 19:03:56.000000000 +0000
++++ ./.github/workflows/android.yml	2026-12-28 19:12:08.855322372 +0000
+@@ -38,7 +38,23 @@
+           gradle-version: '9.5.0'
+ 
+       - name: Build debug APK
+-        run: gradle --no-daemon --stacktrace assembleDebug
++        run: |
++          set -o pipefail
++          gradle --no-daemon --stacktrace clean assembleDebug 2>&1 | tee build.log
++
++      - name: Run lint
++        run: gradle --no-daemon lintDebug 2>&1 | tee lint.log; exit ${PIPESTATUS[0]}
++        continue-on-error: true
++
++      - name: Upload build log and lint report
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: SheruAI-logs
++          path: |
++            build.log
++            lint.log
++            app/build/reports/lint-results-debug.*
+ 
+       - name: Create APK checksum
+         run: sha256sum app/build/outputs/apk/debug/app-debug.apk > app/build/outputs/apk/debug/app-debug.apk.sha256
+diff -urN /tmp/o2/CHANGELOG.md ./CHANGELOG.md
+--- /tmp/o2/CHANGELOG.md	1970-01-01 00:00:00.000000000 +0000
++++ ./CHANGELOG.md	2026-12-28 19:13:41.152799846 +0000
+@@ -0,0 +1,20 @@
++# 0.46.0 (not yet compiled)
++- Double tap on empty home space, with a selectable action (Gesture Controls).
++- Long-press for Customize now also works on empty grid space.
++
++# 0.45.1 (not yet compiled)
++- Widgets can scroll without opening the drawer; app list refreshes on return.
++- All six home buttons restored (scrolling row).
++- Work apps in folders; App info for Work apps; Remove a widget in Customize.
++- Fixed reorder, reset, Home Elements Cancel and large-font folder tiles.
++- AGP 9.3.3; lint no longer blocks the APK.
++
++# 0.45.0 (not yet compiled)
++- Fixed swipe gestures; added long-press on empty home space for Customize.
++- Back no longer closes the home screen. Long-press a home icon (no drag) for options.
++- Fixed data loss in folder editing and hidden apps; safer backup restore.
++- Widget configuration now goes through AppWidgetHost; pending widget survives restart.
++- Work badge on icon-pack icons; less reloading on resume.
++- Per-theme backgrounds, Minimal Dark, glow fading fix.
++- Home bottom bar is one row; Wallpaper, Add Widget, Device Info are in Customize.
++- CI: clean build, lint, logs.
+diff -urN /tmp/o2/app/build.gradle.kts ./app/build.gradle.kts
+--- /tmp/o2/app/build.gradle.kts	2026-12-28 19:03:56.000000000 +0000
++++ ./app/build.gradle.kts	2026-12-28 19:13:41.152690643 +0000
+@@ -10,8 +10,8 @@
+         applicationId = "com.sheru.launcher"
+         minSdk = 28
+         targetSdk = 35
+-        versionCode = 44
+-        versionName = "0.44.0"
++        versionCode = 47
++        versionName = "0.46.0"
+     }
+ 
+     compileOptions {
+diff -urN /tmp/o2/app/src/main/AndroidManifest.xml ./app/src/main/AndroidManifest.xml
+--- /tmp/o2/app/src/main/AndroidManifest.xml	2026-12-28 18:56:58.000000000 +0000
++++ ./app/src/main/AndroidManifest.xml	2026-12-28 19:10:29.601995993 +0000
+@@ -9,7 +9,7 @@
+   </queries>
+   <application android:label="Sheru AI" android:icon="@drawable/logo" android:allowBackup="true" android:supportsRtl="true" android:hardwareAccelerated="true" android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.NoActionBar">
+     <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+-        android:windowSoftInputMode="adjustPan" android:configChanges="orientation|screenSize|keyboardHidden|locale|layoutDirection|fontScale|density">
++        android:windowSoftInputMode="adjustPan" android:configChanges="orientation|screenSize|keyboardHidden|locale|layoutDirection|fontScale|density|uiMode|screenLayout|smallestScreenSize">
+       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>
+     </activity>
+diff -urN /tmp/o2/app/src/main/java/com/sheru/launcher/MainActivity.kt ./app/src/main/java/com/sheru/launcher/MainActivity.kt
+--- /tmp/o2/app/src/main/java/com/sheru/launcher/MainActivity.kt	2026-12-28 19:01:46.000000000 +0000
++++ ./app/src/main/java/com/sheru/launcher/MainActivity.kt	2026-12-28 19:13:41.152384336 +0000
+@@ -116,7 +116,7 @@
+         override fun onPackagesUnavailable(p: Array<String>, u: UserHandle, r: Boolean) = scheduleRender(p.toList())
+         override fun onPackagesSuspended(p: Array<String>, u: UserHandle) = scheduleRender(p.toList())
+         override fun onPackagesUnsuspended(p: Array<String>, u: UserHandle) = scheduleRender(p.toList())
+-        override fun onShortcutsChanged(p: String, shortcuts: MutableList<android.content.pm.ShortcutInfo>, u: UserHandle) = scheduleRender()
++        override fun onShortcutsChanged(p: String, shortcuts: MutableList<android.content.pm.ShortcutInfo>, u: UserHandle) {}
+     }
+ 
+     override fun onCreate(b: Bundle?) {
+@@ -125,6 +125,7 @@
+         window.navigationBarColor = Color.BLACK
+         window.decorView.systemUiVisibility = 0
+         launcher.registerCallback(callback, Handler(Looper.getMainLooper()))
++        pendingWidgetId = b?.getInt("pending_widget", -1) ?: -1
+         configureAppShortcuts()
+         if (!prefs.contains("home")) seedHome()
+         handleShortcutIntent(intent)
+@@ -148,6 +149,10 @@
+         val found = wanted.mapNotNull { w -> all.firstOrNull { it.componentName.packageName.contains(w) } }
+         prefs.edit().putStringSet("home", found.map { key(it) }.toSet()).apply()
+     }
++    override fun onSaveInstanceState(out: Bundle) {
++        out.putInt("pending_widget", pendingWidgetId)
++        super.onSaveInstanceState(out)
++    }
+     override fun onStart() {
+         super.onStart()
+         runCatching { widgetHost.startListening(); widgetListening = true }
+@@ -160,8 +165,6 @@
+     override fun onResume() {
+         super.onResume()
+         appCatalogCache.clear()
+-        appLabelCache.evictAll()
+-        iconDrawableCache.evictAll()
+         render()
+     }
+     override fun onDestroy() {
+@@ -281,7 +284,7 @@
+                 }
+             }
+             root.put("preferences", values)
+-            contentResolver.openOutputStream(uri)?.use { it.write(root.toString(2).toByteArray(Charsets.UTF_8)) }
++            contentResolver.openOutputStream(uri, "wt")?.use { it.write(root.toString(2).toByteArray(Charsets.UTF_8)) }
+                 ?: error("Could not open the selected file")
+             Toast.makeText(this, "Launcher settings backup saved.", Toast.LENGTH_LONG).show()
+         }.onFailure {
+@@ -305,6 +308,14 @@
+                 val validationKey = validationKeys.next()
+                 require(validationKey.isNotBlank() && validationKey != "widget_ids") { "Invalid backup preference key" }
+                 val item = values.getJSONObject(validationKey)
++                val expected = when {
++                    validationKey in setOf("theme", "wall", "columns", "size", "shape", "sort", "drawer_layout", "widget_height", "double_tap") -> "int"
++                    validationKey.startsWith("gesture_") || validationKey.startsWith("home_show_") -> "boolean"
++                    validationKey in setOf("home", "hidden") -> "stringSet"
++                    validationKey in setOf("home_order", "folders", "icon_pack") || validationKey.startsWith("name_") -> "string"
++                    else -> null
++                }
++                require(expected == null || item.optString("type") == expected) { "Damaged value for $validationKey" }
+                 when (item.optString("type")) {
+                     "string" -> item.getString("value")
+                     "int" -> item.getInt("value")
+@@ -343,6 +354,10 @@
+                 }
+             }
+             editor.apply()
++            appLabelCache.evictAll()
++            iconDrawableCache.evictAll()
++            loadedIconPack = ""
++            iconPackMap.clear()
+             render()
+             Toast.makeText(this, "Launcher settings restored.", Toast.LENGTH_LONG).show()
+         }.onFailure {
+@@ -372,7 +387,6 @@
+     @Deprecated("Deprecated in Java")
+     override fun onBackPressed() {
+         if (drawer) { drawer = false; query = ""; render() }
+-        else super.onBackPressed()
+     }
+ 
+     private fun box(fill: Int, stroke: Int, radius: Int) = GradientDrawable().apply {
+@@ -461,7 +475,7 @@
+                 if (id != 0) packRes.getDrawable(id, theme) else null
+             }.getOrNull() else null
+         } else null
+-        val drawable = resolved ?: a.getBadgedIcon(0)
++        val drawable = resolved?.let { packageManager.getUserBadgedIcon(it, a.user) } ?: a.getBadgedIcon(0)
+         drawable.constantState?.let { iconDrawableCache.put(cacheKey, it) }
+         return runCatching { drawable.constantState?.newDrawable(resources)?.mutate() ?: drawable }
+             .getOrElse { drawable }
+@@ -545,11 +559,7 @@
+         }
+         val configure = info.configure
+         if (configure != null) {
+-            val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+-                component = configure
+-                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+-            }
+-            runCatching { startActivityForResult(intent, REQUEST_WIDGET_CONFIG) }
++            runCatching { widgetHost.startAppWidgetConfigureActivityForResult(this, id, 0, REQUEST_WIDGET_CONFIG, null) }
+                 .onFailure { saveWidgetId(id) }
+         } else saveWidgetId(id)
+     }
+@@ -594,6 +604,18 @@
+             }.setNegativeButton("Cancel", null).show()
+     }
+ 
++    private fun chooseWidgetToRemove() {
++        val ids = savedWidgetIds().mapNotNull { it.toIntOrNull() }
++        if (ids.isEmpty()) {
++            Toast.makeText(this, "No widgets added.", Toast.LENGTH_SHORT).show()
++            return
++        }
++        val titles = ids.map { widgetManager.getAppWidgetInfo(it)?.loadLabel(packageManager) ?: "Unavailable widget" }
++        AlertDialog.Builder(this).setTitle("Remove a widget")
++            .setItems(titles.toTypedArray()) { _, i -> removeWidget(ids[i]) }
++            .setNegativeButton("Cancel", null).show()
++    }
++
+     private fun renderWidgets(root: LinearLayout) {
+         val storedIds = savedWidgetIds()
+         // Widget IDs are positive integers allocated by AppWidgetHost. Reject
+@@ -673,7 +695,7 @@
+         if (from < 0 || to < 0 || from == to) return
+         val moved = current.removeAt(from)
+         current.add(to.coerceIn(0, current.size), moved)
+-        saveHomeOrder(current)
++        saveHomeOrder(current + orderedHomeKeys())
+         render()
+     }
+ 
+@@ -685,31 +707,9 @@
+             background = Wall(accent, prefs.getInt("wall", 0), prefs.getInt("theme", 0), resources.displayMetrics.density)
+             setPadding(dp(12), dp(12), dp(12), dp(12))
+         }
+-        var touchStartY = 0f
+-        var touchStartX = 0f
+-        root.setOnTouchListener { _, event ->
+-            when (event.action) {
+-                android.view.MotionEvent.ACTION_DOWN -> {
+-                    touchStartY = event.y
+-                    touchStartX = event.x
+-                    false
+-                }
+-                android.view.MotionEvent.ACTION_UP -> {
+-                    val deltaY = event.y - touchStartY
+-                    val deltaX = event.x - touchStartX
+-                    if (kotlin.math.abs(deltaY) > dp(90) && kotlin.math.abs(deltaY) > kotlin.math.abs(deltaX) * 1.25f) {
+-                        if (!drawer && deltaY < -dp(90) && prefs.getBoolean("gesture_swipe_up", true)) {
+-                            drawer = true; query = ""; render()
+-                        } else if (!drawer && deltaY > dp(90) && touchStartY < dp(90) && prefs.getBoolean("gesture_swipe_down", true)) {
+-                            controlCenter()
+-                        } else if (drawer && deltaY > dp(90) && touchStartY < dp(90)) {
+-                            drawer = false; query = ""; render()
+-                        }
+-                    }
+-                    false
+-                }
+-                else -> false
+-            }
++        if (!drawer) {
++            val rootGestures = emptyGestures()
++            root.setOnTouchListener { _, e -> rootGestures.onTouchEvent(e); true }
+         }
+         if (drawer) {
+             root.addView(LinearLayout(this).apply {
+@@ -788,17 +788,81 @@
+         root.addView(gridArea, LinearLayout.LayoutParams(-1, 0, 1f))
+         grid?.emptyView = empty
+         if (!drawer) {
+-            root.addView(row(
+-                button("Control Center") { controlCenter() },
+-                button("All apps") { drawer = true; render() }
+-            ))
+-            root.addView(row(button("Customize") { customize() }, button("Wallpaper") { openSettings(Intent.ACTION_SET_WALLPAPER) }))
+-            root.addView(row(button("+ Add Widget") { addWidget() }, button("Device Info") { deviceInfo() }))
++            val gestures = emptyGestures()
++            var onEmpty = false
++            grid?.setOnTouchListener { view, e ->
++                if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN)
++                    onEmpty = (view as GridView).pointToPosition(e.x.toInt(), e.y.toInt()) == AdapterView.INVALID_POSITION
++                if (onEmpty) gestures.onTouchEvent(e)
++                false
++            }
++        }
++        if (!drawer) {
++            val bar = LinearLayout(this)
++            listOf<Pair<String, () -> Unit>>(
++                "All apps" to { drawer = true; render() },
++                "Control Center" to { controlCenter() },
++                "Customize" to { customize() },
++                "Wallpaper" to { openSettings(Intent.ACTION_SET_WALLPAPER) },
++                "+ Add Widget" to { addWidget() },
++                "Device Info" to { deviceInfo() }
++            ).forEach { (title, action) ->
++                bar.addView(button(title, false, action), LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
++            }
++            root.addView(HorizontalScrollView(this).apply { addView(bar) })
+         }
+         setContentView(root)
+         refresh()
+     }
+ 
++    private var downX = 0f
++    private var downY = 0f
++    override fun dispatchTouchEvent(e: android.view.MotionEvent): Boolean {
++        val dx = e.rawX - downX
++        val dy = e.rawY - downY
++        when (e.actionMasked) {
++            android.view.MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY }
++            android.view.MotionEvent.ACTION_MOVE ->
++                if (kotlin.math.hypot(dx, dy) > dp(16)) window.decorView.cancelLongPress()
++            android.view.MotionEvent.ACTION_UP ->
++                if (kotlin.math.abs(dy) > dp(90) && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.25f) {
++                    val fromTop = downY < dp(120)
++                    val onWidget = !drawer && widgetViewCache.values.any {
++                        val area = Rect()
++                        it.isShown && it.getGlobalVisibleRect(area) && area.contains(downX.toInt(), downY.toInt())
++                    }
++                    val action: (() -> Unit)? = when {
++                        onWidget -> null
++                        !drawer && dy < 0 && grid?.canScrollVertically(1) != true &&
++                            prefs.getBoolean("gesture_swipe_up", true) -> ({ drawer = true; query = ""; render() })
++                        !drawer && dy > 0 && fromTop && prefs.getBoolean("gesture_swipe_down", true) -> ({ controlCenter() })
++                        drawer && dy > 0 && fromTop -> ({ drawer = false; query = ""; render() })
++                        else -> null
++                    }
++                    if (action != null) {
++                        e.action = android.view.MotionEvent.ACTION_CANCEL
++                        super.dispatchTouchEvent(e)
++                        action()
++                        return true
++                    }
++                }
++        }
++        return super.dispatchTouchEvent(e)
++    }
++
++    private fun emptyGestures() = android.view.GestureDetector(this,
++        object : android.view.GestureDetector.SimpleOnGestureListener() {
++            override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
++                when (prefs.getInt("double_tap", 1)) {
++                    1 -> { drawer = true; query = ""; render() }
++                    2 -> controlCenter()
++                    3 -> customize()
++                }
++                return true
++            }
++            override fun onLongPress(e: android.view.MotionEvent) = customize()
++        })
++
+     private fun refresh() {
+         apps = loadApps()
+         drawerCountView?.text = "${apps.size} apps shown  •  ${if (work) "Work profile" else "Personal profile"}"
+@@ -873,7 +937,7 @@
+                             View.DROP -> {
+                                 target.alpha = 1f
+                                 val dragged = event.clipData?.getItemAt(0)?.text?.toString()
+-                                if (dragged != null) moveHomeApp(dragged, key(a))
++                                if (dragged == key(a)) options(a) else if (dragged != null) moveHomeApp(dragged, key(a))
+                                 true
+                             }
+                             else -> true
+@@ -931,7 +995,8 @@
+                             runCatching { startActivity(intent) }
+                                 .onFailure { openSettings(Settings.ACTION_SETTINGS) }
+                         } else {
+-                            Toast.makeText(this, "Work Profile apps are managed by Android and Shelter.", Toast.LENGTH_LONG).show()
++                            runCatching { launcher.startAppDetailsActivity(a.componentName, a.user, null, null) }
++                                .onFailure { Toast.makeText(this, "Work Profile apps are managed by Android and Shelter.", Toast.LENGTH_LONG).show() }
+                         }
+                     }
+                     3 -> {
+@@ -969,7 +1034,7 @@
+             "SIM & Mobile Network" to Settings.ACTION_DATA_ROAMING_SETTINGS,
+             "Bluetooth" to Settings.ACTION_BLUETOOTH_SETTINGS,
+             "Airplane Mode" to Settings.ACTION_AIRPLANE_MODE_SETTINGS,
+-            "Hotspot" to Settings.ACTION_TETHER_SETTINGS,
++            "Hotspot" to "android.settings.TETHER_SETTINGS",
+             "Display & Brightness" to Settings.ACTION_DISPLAY_SETTINGS,
+             "Battery Saver" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+             "Sound" to Settings.ACTION_SOUND_SETTINGS,
+@@ -1100,7 +1165,7 @@
+                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+             })
+             tile.addView(text("${folder.keys.size} apps", 10f, Color.LTGRAY).apply { gravity = Gravity.CENTER })
+-            strip.addView(tile, LinearLayout.LayoutParams(dp(116), dp(94)).apply {
++            strip.addView(tile, LinearLayout.LayoutParams(dp(116), -2).apply {
+                 setMargins(0, dp(5), dp(9), dp(7))
+             })
+         }
+@@ -1112,8 +1177,7 @@
+     }
+ 
+     private fun createFolder() {
+-        val available = runCatching { launcher.getActivityList(null, Process.myUserHandle()) }
+-            .getOrDefault(emptyList()).filter { it.componentName.packageName != packageName && key(it) !in hiddenApps() }
++        val available = allApps().filter { it.componentName.packageName != packageName && key(it) !in hiddenApps() }
+             .sortedBy { label(it).lowercase(Locale.ROOT) }
+         if (available.isEmpty()) {
+             Toast.makeText(this, "No apps available for a folder.", Toast.LENGTH_SHORT).show()
+@@ -1124,7 +1188,7 @@
+             .setPositiveButton("Next") { _, _ ->
+                 val folderName = nameInput.text.toString().trim().ifBlank { "My Folder" }.take(24)
+                 val selected = BooleanArray(available.size)
+-                val choices = available.map { label(it) }.toTypedArray()
++                val choices = available.map { menuLabel(it) }.toTypedArray()
+                 AlertDialog.Builder(this).setTitle("Select apps for $folderName")
+                     .setMultiChoiceItems(choices, selected) { _, which, checked -> selected[which] = checked }
+                     .setPositiveButton("Create") { _, _ ->
+@@ -1139,15 +1203,22 @@
+             }.setNegativeButton("Cancel", null).show()
+     }
+ 
++    private fun allApps(): List<LauncherActivityInfo> =
++        runCatching { users.userProfiles }.getOrDefault(listOf(Process.myUserHandle()))
++            .flatMap { runCatching { launcher.getActivityList(null, it) }.getOrDefault(emptyList()) }
++
++    private fun menuLabel(a: LauncherActivityInfo) =
++        if (a.user == Process.myUserHandle()) label(a) else label(a) + " (Work)"
++
+     private fun openFolder(folder: HomeFolder) {
+-        val all = runCatching { launcher.getActivityList(null, Process.myUserHandle()) }.getOrDefault(emptyList())
++        val all = allApps()
+         val contents = all.filter { key(it) in folder.keys && key(it) !in hiddenApps() }
+         if (contents.isEmpty()) {
+             AlertDialog.Builder(this).setTitle(folder.name).setMessage("This folder has no available apps.")
+                 .setPositiveButton("OK", null).show()
+             return
+         }
+-        val labels = contents.map { label(it) }.toTypedArray()
++        val labels = contents.map { menuLabel(it) }.toTypedArray()
+         AlertDialog.Builder(this).setTitle(folder.name).setItems(labels) { _, which -> open(contents[which]) }
+             .setNeutralButton("Edit folders") { _, _ -> manageFolders() }
+             .setNegativeButton("Close", null).show()
+@@ -1177,8 +1248,7 @@
+     }
+ 
+     private fun editFolder(folder: HomeFolder, folderIndex: Int, allFolders: List<HomeFolder>) {
+-        val available = runCatching { launcher.getActivityList(null, Process.myUserHandle()) }
+-            .getOrDefault(emptyList())
++        val available = allApps()
+             .filter { it.componentName.packageName != packageName && key(it) !in hiddenApps() }
+             .sortedBy { label(it).lowercase(Locale.ROOT) }
+         if (available.isEmpty()) {
+@@ -1196,11 +1266,12 @@
+                 val newName = nameInput.text.toString().trim().ifBlank { folder.name }.take(24)
+                 val selected = BooleanArray(available.size) { index -> key(available[index]) in folder.keys }
+                 AlertDialog.Builder(this).setTitle("Choose apps for $newName")
+-                    .setMultiChoiceItems(available.map { label(it) }.toTypedArray(), selected) { _, which, checked ->
++                    .setMultiChoiceItems(available.map { menuLabel(it) }.toTypedArray(), selected) { _, which, checked ->
+                         selected[which] = checked
+                     }
+                     .setPositiveButton("Save") { _, _ ->
+-                        val keys = available.filterIndexed { index, app -> selected[index] }.map { key(it) }.distinct()
++                        val keys = available.filterIndexed { index, app -> selected[index] }.map { key(it) }.distinct() +
++                            folder.keys.filter { k -> available.none { key(it) == k } }
+                         val updated = allFolders.toMutableList()
+                         updated[folderIndex] = HomeFolder(newName, keys)
+                         saveFolders(updated)
+@@ -1221,8 +1292,7 @@
+             .getOrDefault(emptyList())
+         val hiddenInfos = all.filter { key(it) in hidden }
+         if (hiddenInfos.isEmpty()) {
+-            prefs.edit().remove("hidden").apply()
+-            Toast.makeText(this, "Hidden app list cleaned.", Toast.LENGTH_SHORT).show()
++            Toast.makeText(this, "Hidden apps are currently unavailable.", Toast.LENGTH_SHORT).show()
+             return
+         }
+         val labels = hiddenInfos.map { label(it) }.toTypedArray()
+@@ -1246,6 +1316,8 @@
+                 val retainedWidgetIds = savedWidgetIds()
+                 prefs.edit().clear().putStringSet("widget_ids", retainedWidgetIds).apply()
+                 seedHome()
++                appLabelCache.evictAll()
++                iconDrawableCache.evictAll()
+                 render()
+                 Toast.makeText(this, "Launcher preferences reset.", Toast.LENGTH_SHORT).show()
+             }
+@@ -1274,7 +1346,10 @@
+                 if (which == 0) prefs.edit().putBoolean("gesture_swipe_up", enabled).apply()
+                 if (which == 1) prefs.edit().putBoolean("gesture_swipe_down", enabled).apply()
+             }
+-            .setPositiveButton("Done", null).show()
++            .setPositiveButton("Done", null)
++            .setNeutralButton("Double-tap action") { _, _ ->
++                pick("Double-tap action", arrayOf("Nothing", "All apps", "Control Center", "Customize"), "double_tap", intArrayOf(0, 1, 2, 3))
++            }.show()
+     }
+ 
+     private fun widgetSizeSettings() {
+@@ -1295,9 +1370,14 @@
+         val checked = BooleanArray(keys.size) { prefs.getBoolean(keys[it], true) }
+         AlertDialog.Builder(this).setTitle("Home Screen Elements")
+             .setMultiChoiceItems(labels, checked) { _, which, enabled ->
+-                prefs.edit().putBoolean(keys[which], enabled).apply()
++                checked[which] = enabled
++            }
++            .setPositiveButton("Apply") { _, _ ->
++                val editor = prefs.edit()
++                keys.indices.forEach { editor.putBoolean(keys[it], checked[it]) }
++                editor.apply()
++                render()
+             }
+-            .setPositiveButton("Apply") { _, _ -> render() }
+             .setNegativeButton("Cancel", null).show()
+     }
+ 
+@@ -1306,11 +1386,11 @@
+             "Set default home app", "Display settings", "Wi-Fi settings", "Battery saver",
+             "Control Center", "Bluetooth settings", "Mobile network settings", "Hotspot settings",
+             "Sound settings", "Location settings", "Notification settings", "Wallpaper", "App grid columns",
+-            "Device & Performance", "Add Home Widget", "Refresh app list", "Manage hidden apps", "Sort apps A–Z / Z–A", "Create app folder", "Manage app folders", "Backup launcher settings", "Restore launcher settings", "Reset launcher preferences", "Widget height", "Home Screen Elements")
++            "Device & Performance", "Add Home Widget", "Refresh app list", "Manage hidden apps", "Sort apps A–Z / Z–A", "Create app folder", "Manage app folders", "Backup launcher settings", "Restore launcher settings", "Reset launcher preferences", "Widget height", "Home Screen Elements", "Remove a widget")
+         AlertDialog.Builder(this).setTitle("Customize").setItems(menu) { _, i ->
+             when (i) {
+                 0 -> pick("Color style · Accent Presets", names, "theme", IntArray(names.size) { it })
+-                1 -> pick("Background", arrayOf("Neon lines", "Soft glow", "Pure black"), "wall", intArrayOf(0, 1, 2))
++                1 -> pick("Background", arrayOf("Neon lines", "Soft glow", "Pure black", "Minimal dark"), "wall", intArrayOf(0, 1, 2, 3))
+                 2 -> pick("Icon size", arrayOf("Small", "Medium", "Large"), "size", intArrayOf(48, 56, 68))
+                 3 -> pick("Icon shape", arrayOf("Sharp", "Rounded", "Circle"), "shape", intArrayOf(3, 14, 40))
+                 4 -> chooseIconPack()
+@@ -1322,7 +1402,7 @@
+                 10 -> controlCenter()
+                 11 -> openSettings(Settings.ACTION_BLUETOOTH_SETTINGS)
+                 12 -> openSettings(Settings.ACTION_DATA_ROAMING_SETTINGS)
+-                13 -> openSettings(Settings.ACTION_TETHER_SETTINGS)
++                13 -> openSettings("android.settings.TETHER_SETTINGS")
+                 14 -> openSettings(Settings.ACTION_SOUND_SETTINGS)
+                 15 -> openSettings(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                 16 -> openSettings("android.settings.NOTIFICATION_SETTINGS")
+@@ -1340,6 +1420,7 @@
+                 28 -> resetLauncherSettings()
+                 29 -> widgetSizeSettings()
+                 30 -> homeElementSettings()
++                31 -> chooseWidgetToRemove()
+             }
+         }.show()
+     }
+@@ -1359,7 +1440,16 @@
+         val w = bounds.width().toFloat(); val h = bounds.height().toFloat()
+         if (w <= 0f || h <= 0f) return
+         val alphaLayer = if (drawableAlpha < 255) c.saveLayerAlpha(0f, 0f, w, h, drawableAlpha) else -1
+-        c.drawColor(Color.BLACK)
++        val tint = intArrayOf(0x050B18, 0x0E0618, 0x140507, 0x03100A, 0x0D1014, 0x08080A, 0x080720, 0x120E03, 0x061216)
++        c.drawColor(when (style) {
++            2 -> Color.BLACK
++            3 -> 0xFF101114.toInt()
++            else -> 0xFF000000.toInt() or tint[persona.coerceIn(tint.indices)]
++        })
++        if (style == 3) {
++            if (alphaLayer >= 0) c.restoreToCount(alphaLayer)
++            return
++        }
+         // Rounded joins/caps reduce jagged-looking corners on dense panels while
+         // keeping the artwork vector-based and inexpensive to render.
+         p.strokeCap = Paint.Cap.ROUND
+@@ -1368,6 +1458,7 @@
+         // stays black; Soft Glow gets only its glow; Neon Lines gets both layers.
+         if (style != 2) {
+             p.style = Paint.Style.FILL
++            p.color = Color.BLACK
+             val glowRadius = maxOf(w, h)
+             if (cachedGlow == null || cachedGlowWidth != w || cachedGlowHeight != h) {
+                 cachedGlow = RadialGradient(w, h * 0.25f, glowRadius, accent and 0x55FFFFFF, 0, Shader.TileMode.CLAMP)
+diff -urN /tmp/o2/build.gradle.kts ./build.gradle.kts
+--- /tmp/o2/build.gradle.kts	2026-12-28 18:56:58.000000000 +0000
++++ ./build.gradle.kts	2026-12-28 19:12:08.854564619 +0000
+@@ -1,3 +1,3 @@
+ plugins {
+-    id("com.android.application") version "9.3.1" apply false
++    id("com.android.application") version "9.3.3" apply false
+ }
