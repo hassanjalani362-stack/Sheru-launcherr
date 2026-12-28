@@ -14,13 +14,16 @@ jobs:
         with:
           gradle-version: '9.5.0'
       - run: |
+          find . -type f -not -path './.git/*'
+          f=$(find . -name 'settings.gradle*' | head -n 1)
+          if [ -z "$f" ]; then echo "PROJECT NOT FOUND"; exit 1; fi
+          cd "$(dirname "$f")"
           set -o pipefail
-          cd src
-          gradle --no-daemon assembleDebug 2>&1 | tee ../build.log
+          gradle --no-daemon assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: SheruAI
           path: |
             build.log
-            src/app/build/outputs/apk/debug/app-debug.apk
+            **/app-debug.apk
